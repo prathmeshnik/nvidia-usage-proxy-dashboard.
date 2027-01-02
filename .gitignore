@@ -43,4 +43,7 @@ logs/
 *~
 tmp/
 temp/
+docs/nvidia-build-pricing.md
 landing/
+/wrangler.jsonc
+opencode.json

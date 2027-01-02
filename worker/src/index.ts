@@ -5,7 +5,12 @@ interface Env {
   // Comma-separated "label:key" pairs, e.g. "opencode:sk-proxy-xxx,laptop:sk-proxy-yyy".
   // A bare key without a label is named "default".
   PROXY_API_KEY: string;
-  DASHBOARD_TOKEN: string;
+  // Public Firebase project id (a Worker var, not a secret).
+  FIREBASE_PROJECT_ID?: string;
+  // Comma-separated owner/admin emails that inherit legacy data.
+  ADMIN_EMAILS?: string;
+  // Legacy name kept as an alias for ADMIN_EMAILS during migration.
+  ALLOWED_EMAILS?: string;
   NVIDIA_BASE_URL?: string;
   DB: D1Database;
   LIVE_FEED: DurableObjectNamespace<LiveFeed>;
@@ -119,9 +124,10 @@ export class LiveFeed extends DurableObject {
   }
 }
 
-function pushLive(env: Env, ctx: ExecutionContext, event: Record<string, unknown>): void {
+function pushLive(env: Env, ctx: ExecutionContext, userId: number | null, event: Record<string, unknown>): void {
   try {
-    const stub = env.LIVE_FEED.get(env.LIVE_FEED.idFromName("global"));
+    const name = userId === null ? "legacy" : `user:${userId}`;
+    const stub = env.LIVE_FEED.get(env.LIVE_FEED.idFromName(name));
     const req = new Request("https://live/push", { method: "POST", body: JSON.stringify(event) });
     ctx.waitUntil(stub.fetch(req).then((r) => r.body?.cancel()).catch(() => undefined));
   } catch { /* live feed is best-effort only */ }
@@ -153,6 +159,7 @@ interface TokenSplit {
 
 interface LogRow extends TokenSplit {
   ts: number;
+  userId?: number | null;
   keyLabel: string;
   path: string;
   model: string | null;
@@ -271,16 +278,41 @@ function errorMessageOf(data: unknown, fallback: string): string {
   return fallback;
 }
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
+const CORS_HEADERS = {
   "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Dashboard-Token",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type",
 };
+
+// Only the landing and dashboard origins may call the API from a browser.
+const TRUSTED_ORIGINS = [
+  "https://nvidia.madebynik.in",
+  "https://www.nvidia.madebynik.in",
+];
+
+function isLocalDevHost(url: URL): boolean {
+  return url.hostname === "localhost" || url.hostname === "127.0.0.1";
+}
+
+function localOrigin(origin: string): boolean {
+  try {
+    const u = new URL(origin);
+    return u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "127.0.0.1");
+  } catch {
+    return false;
+  }
+}
+
+function originAllowed(req: Request, url: URL): boolean {
+  const origin = req.headers.get("origin");
+  if (!origin) return true;
+  if (TRUSTED_ORIGINS.includes(origin)) return true;
+  return isLocalDevHost(url) && localOrigin(origin);
+}
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "Content-Type": "application/json", ...corsHeaders },
+    headers: { "Content-Type": "application/json", ...CORS_HEADERS },
   });
 }
 
@@ -293,36 +325,195 @@ function randomHex(bytes: number): string {
   return [...crypto.getRandomValues(new Uint8Array(bytes))].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function validateToken(token: string, env: Env): Promise<boolean> {
-  if (!token) return false;
-  if (env.DASHBOARD_TOKEN && token === env.DASHBOARD_TOKEN) return true;
-  const hash = await sha256Hex(token);
+interface VerifiedIdentity {
+  uid: string;
+  email: string;
+  name: string | null;
+  picture: string | null;
+}
+
+interface DashboardUser extends VerifiedIdentity {
+  id: number;
+  role: string;
+}
+
+interface FirebaseClaims {
+  sub?: unknown;
+  email?: unknown;
+  email_verified?: unknown;
+  name?: unknown;
+  picture?: unknown;
+  aud?: unknown;
+  iss?: unknown;
+  exp?: unknown;
+  iat?: unknown;
+}
+
+type VerifyResult =
+  | { ok: true; user: VerifiedIdentity }
+  | { ok: false; status: 401 | 403; code: string; message: string };
+
+const FIREBASE_JWKS_URL = "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
+let firebaseJwks: { at: number; keys: Map<string, CryptoKey> } | null = null;
+
+function base64UrlToBytes(part: string): Uint8Array {
+  const b64 = part.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(part.length / 4) * 4, "=");
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function firebaseKeys(force = false): Promise<Map<string, CryptoKey>> {
+  if (!force && firebaseJwks && Date.now() - firebaseJwks.at < 3_600_000) return firebaseJwks.keys;
+  const res = await fetch(FIREBASE_JWKS_URL);
+  if (!res.ok) throw new Error(`firebase jwks returned ${res.status}`);
+  const data = (await res.json()) as { keys?: (JsonWebKey & { kid?: string })[] };
+  const keys = new Map<string, CryptoKey>();
+  for (const jwk of data.keys ?? []) {
+    if (!jwk.kid || jwk.kty !== "RSA") continue;
+    const key = await crypto.subtle.importKey(
+      "jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"],
+    );
+    keys.set(jwk.kid, key);
+  }
+  firebaseJwks = { at: Date.now(), keys };
+  return keys;
+}
+
+const unauthorized = (message = "Sign in required."): VerifyResult => ({
+  ok: false, status: 401, code: "unauthorized", message,
+});
+
+/** Verifies a Firebase Auth ID token against Google's public JWKS. */
+async function verifyFirebaseToken(token: string, env: Env): Promise<VerifyResult> {
+  const projectId = env.FIREBASE_PROJECT_ID?.trim() ?? "";
+  if (!projectId || /^replace/i.test(projectId)) {
+    return { ok: false, status: 403, code: "not_configured", message: "Firebase project is not configured on the Worker." };
+  }
+  const parts = token.split(".");
+  if (parts.length !== 3) return unauthorized();
+  let header: { alg?: unknown; kid?: unknown };
+  let claims: FirebaseClaims;
+  try {
+    header = JSON.parse(new TextDecoder().decode(base64UrlToBytes(parts[0]))) as typeof header;
+    claims = JSON.parse(new TextDecoder().decode(base64UrlToBytes(parts[1]))) as FirebaseClaims;
+  } catch {
+    return unauthorized();
+  }
+  if (header.alg !== "RS256" || typeof header.kid !== "string") return unauthorized();
+  try {
+    let key = (await firebaseKeys()).get(header.kid);
+    if (!key) key = (await firebaseKeys(true)).get(header.kid);
+    if (!key) return unauthorized();
+    const signed = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+    const valid = await crypto.subtle.verify(
+      "RSASSA-PKCS1-v1_5", key, base64UrlToBytes(parts[2]), signed,
+    );
+    if (!valid) return unauthorized();
+  } catch (e) {
+    console.error("firebase token verification failed", e);
+    return unauthorized("Could not verify sign-in. Try again.");
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const exp = Number(claims.exp);
+  const iat = Number(claims.iat);
+  if (!Number.isFinite(exp) || exp <= now || !Number.isFinite(iat) || iat > now + 300) return unauthorized();
+  if (claims.aud !== projectId) return unauthorized();
+  if (claims.iss !== `https://securetoken.google.com/${projectId}`) return unauthorized();
+
+  const uid = typeof claims.sub === "string" ? claims.sub : "";
+  const email = typeof claims.email === "string" ? claims.email.trim().toLowerCase() : "";
+  if (!uid || !email) return unauthorized();
+  if (claims.email_verified !== true) {
+    return { ok: false, status: 403, code: "email_not_verified", message: "Verify your email address, then sign in again." };
+  }
+  return {
+    ok: true,
+    user: {
+      uid,
+      email,
+      name: typeof claims.name === "string" ? claims.name : null,
+      picture: typeof claims.picture === "string" ? claims.picture : null,
+    },
+  };
+}
+
+function adminEmails(env: Env): string[] {
+  return (env.ADMIN_EMAILS ?? env.ALLOWED_EMAILS ?? "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+}
+
+async function claimLegacyData(env: Env, userId: number): Promise<void> {
+  try {
+    await env.DB.batch([
+      env.DB.prepare("UPDATE logs SET user_id = ? WHERE user_id IS NULL").bind(userId),
+      env.DB.prepare("UPDATE api_keys SET user_id = ? WHERE user_id IS NULL").bind(userId),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO user_settings (user_id, key, value, updated_at)
+         SELECT ?, key, value, updated_at FROM settings WHERE key = ?`,
+      ).bind(userId, "nvidia_api_key"),
+      env.DB.prepare("DELETE FROM settings WHERE key = ?").bind("nvidia_api_key"),
+    ]);
+  } catch (e) {
+    console.error("legacy data claim failed", e);
+  }
+}
+
+/** Creates the account on first sign-in; every verified user gets their own workspace. */
+async function provisionUser(env: Env, identity: VerifiedIdentity): Promise<DashboardUser> {
+  const now = Date.now();
+  const role = adminEmails(env).includes(identity.email.toLowerCase()) ? "admin" : "user";
   const row = await env.DB.prepare(
-    "SELECT id FROM api_keys WHERE kind = 'admin' AND key_hash = ? AND enabled = 1",
-  ).bind(hash).first();
-  return Boolean(row);
+    `INSERT INTO users (firebase_uid, email, name, picture, role, created_at, last_login_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(firebase_uid) DO UPDATE SET
+       email = excluded.email, name = excluded.name, picture = excluded.picture,
+       role = CASE WHEN excluded.role = 'admin' THEN 'admin' ELSE users.role END,
+       last_login_at = excluded.last_login_at
+     RETURNING id, role`,
+  ).bind(identity.uid, identity.email, identity.name, identity.picture, role, now, now).first<{
+    id: number; role: string;
+  }>();
+  if (!row) throw new Error("user provisioning returned no row");
+  if (row.role === "admin") await claimLegacyData(env, row.id);
+  return { ...identity, id: row.id, role: row.role };
 }
 
-/** Returns the presented dashboard token if it is valid (env token or an enabled admin key), else null. */
-async function adminToken(req: Request, env: Env): Promise<string | null> {
-  const token = req.headers.get("x-dashboard-token") ?? req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
-  return (await validateToken(token, env)) ? token : null;
+/** Returns the signed-in user, or the error response to return immediately. */
+async function requireUser(req: Request, env: Env): Promise<DashboardUser | Response> {
+  const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
+  if (!token) return json({ error: "unauthorized", message: "Sign in required." }, 401);
+  const result = await verifyFirebaseToken(token, env);
+  if (!result.ok) return json({ error: result.code, message: result.message }, result.status);
+  return provisionUser(env, result.user);
 }
 
-async function dbProxyLabel(env: Env, supplied: string): Promise<string | null> {
+async function legacyOwnerId(env: Env): Promise<number | null> {
+  try {
+    const row = await env.DB.prepare("SELECT id FROM users WHERE role = 'admin' ORDER BY id LIMIT 1")
+      .first<{ id: number }>();
+    return row?.id ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function dbProxyKey(env: Env, supplied: string): Promise<{ label: string; userId: number | null } | null> {
   const hash = await sha256Hex(supplied);
   const row = await env.DB.prepare(
-    "SELECT label FROM api_keys WHERE kind = 'proxy' AND key_hash = ? AND enabled = 1",
-  ).bind(hash).first<{ label: string }>();
-  return row?.label ?? null;
+    "SELECT label, user_id FROM api_keys WHERE kind = 'proxy' AND key_hash = ? AND enabled = 1",
+  ).bind(hash).first<{ label: string; user_id: number | null }>();
+  if (!row) return null;
+  return { label: row.label, userId: row.user_id ?? await legacyOwnerId(env) };
 }
 
 const NVIDIA_KEY_SETTING = "nvidia_api_key";
 
-async function storedNvidiaKey(env: Env): Promise<string | null> {
+async function storedNvidiaKey(env: Env, userId: number): Promise<string | null> {
   try {
-    const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?")
-      .bind(NVIDIA_KEY_SETTING)
+    const row = await env.DB.prepare("SELECT value FROM user_settings WHERE user_id = ? AND key = ?")
+      .bind(userId, NVIDIA_KEY_SETTING)
       .first<{ value: string }>();
     return row?.value || null;
   } catch (e) {
@@ -331,8 +522,25 @@ async function storedNvidiaKey(env: Env): Promise<string | null> {
   }
 }
 
-async function nvidiaKey(env: Env): Promise<string> {
-  return (await storedNvidiaKey(env)) ?? env.NVIDIA_API_KEY ?? "";
+async function legacyStoredNvidiaKey(env: Env): Promise<string | null> {
+  try {
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?")
+      .bind(NVIDIA_KEY_SETTING)
+      .first<{ value: string }>();
+    return row?.value || null;
+  } catch {
+    return null;
+  }
+}
+
+async function nvidiaKeyFor(env: Env, userId: number | null): Promise<string> {
+  if (userId !== null) {
+    const stored = await storedNvidiaKey(env, userId);
+    if (stored) return stored;
+    const user = await env.DB.prepare("SELECT role FROM users WHERE id = ?").bind(userId).first<{ role: string }>();
+    return user?.role === "admin" ? (env.NVIDIA_API_KEY ?? "") : "";
+  }
+  return (await legacyStoredNvidiaKey(env)) ?? env.NVIDIA_API_KEY ?? "";
 }
 
 function parseProxyKeys(raw: string): Map<string, string> {
@@ -348,13 +556,13 @@ function parseProxyKeys(raw: string): Map<string, string> {
 async function log(env: Env, row: LogRow): Promise<void> {
   try {
     await env.DB.prepare(
-      `INSERT INTO logs (ts, key_label, path, model, prompt_tokens, completion_tokens,
+      `INSERT INTO logs (ts, user_id, key_label, path, model, prompt_tokens, completion_tokens,
         total_tokens, status, latency_ms, ttft_ms, gen_ms, stream, error_detail,
         reasoning_tokens, text_tokens, tool_tokens, split_estimated, session_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(
-        row.ts, row.keyLabel, row.path, row.model, row.promptTokens, row.completionTokens,
+        row.ts, row.userId ?? null, row.keyLabel, row.path, row.model, row.promptTokens, row.completionTokens,
         row.totalTokens, row.status, row.latencyMs, row.ttftMs, row.genMs, row.stream, row.errorDetail,
         row.reasoningTokens ?? null, row.textTokens ?? null, row.toolTokens ?? null, row.splitEstimated ?? 0,
         row.sessionId ?? null,
@@ -371,13 +579,13 @@ async function log(env: Env, row: LogRow): Promise<void> {
 async function insertStart(env: Env, row: LogRow): Promise<number | null> {
   try {
     const res = await env.DB.prepare(
-      `INSERT INTO logs (ts, key_label, path, model, prompt_tokens, completion_tokens,
+      `INSERT INTO logs (ts, user_id, key_label, path, model, prompt_tokens, completion_tokens,
         total_tokens, status, latency_ms, ttft_ms, gen_ms, stream, error_detail,
         reasoning_tokens, text_tokens, tool_tokens, split_estimated, session_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(
-        row.ts, row.keyLabel, row.path, row.model, row.promptTokens, row.completionTokens,
+        row.ts, row.userId ?? null, row.keyLabel, row.path, row.model, row.promptTokens, row.completionTokens,
         row.totalTokens, row.status, row.latencyMs, row.ttftMs, row.genMs, row.stream, row.errorDetail,
         row.reasoningTokens ?? null, row.textTokens ?? null, row.toolTokens ?? null, row.splitEstimated ?? 0,
         row.sessionId ?? null,
@@ -434,9 +642,8 @@ const CUSTOM_BUCKETS = [
 ];
 
 async function dashboard(req: Request, env: Env): Promise<Response> {
-  if (!(await adminToken(req, env))) {
-    return json({ error: "unauthorized" }, 401);
-  }
+  const auth = await requireUser(req, env);
+  if (auth instanceof Response) return auth;
   const params = new URL(req.url).searchParams;
   const now = Date.now();
   let start: number;
@@ -475,7 +682,7 @@ async function dashboard(req: Request, env: Env): Promise<Response> {
 
   // Exclude model discovery noise. Stale status-0 rows stay visible as
   // abandoned requests instead of making a time range look empty.
-  const where = "ts >= ? AND ts <= ? AND path NOT LIKE '/v1/models%'";
+  const where = "ts >= ? AND ts <= ? AND user_id = ? AND path NOT LIKE '/v1/models%'";
 
   const [summary, timeseries, byModel, byKey, recent] = await Promise.all([
     env.DB.prepare(
@@ -491,14 +698,14 @@ async function dashboard(req: Request, env: Env): Promise<Response> {
               COALESCE(SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END), 0) AS errors,
               COALESCE(SUM(CASE WHEN status <> 0 AND total_tokens IS NULL THEN 1 ELSE 0 END), 0) AS missing_usage
        FROM logs WHERE ${where}`,
-    ).bind(start, end).first(),
+    ).bind(start, end, auth.id).first(),
     env.DB.prepare(
       `SELECT CAST((ts + ?) / ? AS INTEGER) * ? - ? AS bucket_ts,
               COUNT(*) AS requests, COALESCE(SUM(total_tokens), 0) AS tokens,
               COALESCE(SUM(prompt_tokens), 0) AS in_tokens,
               COALESCE(SUM(completion_tokens), 0) AS out_tokens
        FROM logs WHERE ${where} GROUP BY bucket_ts ORDER BY bucket_ts`,
-    ).bind(tzOffsetMs, bucketMs, bucketMs, tzOffsetMs, start, end).all<{
+    ).bind(tzOffsetMs, bucketMs, bucketMs, tzOffsetMs, start, end, auth.id).all<{
       bucket_ts: number; requests: number; tokens: number; in_tokens: number; out_tokens: number;
     }>(),
     env.DB.prepare(
@@ -513,17 +720,17 @@ async function dashboard(req: Request, env: Env): Promise<Response> {
               COALESCE(AVG(CASE WHEN gen_ms > 0 THEN completion_tokens * 1000.0 / gen_ms END), 0) AS avg_tps,
               MAX(ts) AS last_ts
        FROM logs WHERE ${where} GROUP BY model ORDER BY tokens DESC, requests DESC LIMIT 500`,
-    ).bind(start, end).all(),
+    ).bind(start, end, auth.id).all(),
     env.DB.prepare(
       `SELECT key_label, COUNT(*) AS requests, COALESCE(SUM(total_tokens), 0) AS tokens
        FROM logs WHERE ${where} GROUP BY key_label ORDER BY tokens DESC`,
-    ).bind(start, end).all(),
+    ).bind(start, end, auth.id).all(),
     env.DB.prepare(
       `SELECT ts, key_label, path, model, prompt_tokens, completion_tokens, total_tokens,
               status, latency_ms, ttft_ms, gen_ms, stream, error_detail,
               reasoning_tokens, text_tokens, tool_tokens, split_estimated, session_id
        FROM logs WHERE ${where} ORDER BY ts DESC LIMIT 200`,
-    ).bind(start, end).all(),
+    ).bind(start, end, auth.id).all(),
   ]);
 
   // Zero-fill missing buckets so the chart always has a continuous axis.
@@ -565,6 +772,7 @@ async function dashboard(req: Request, env: Env): Promise<Response> {
 
 interface ApiKeyRow {
   id: number;
+  user_id: number | null;
   kind: string;
   label: string;
   key_hash: string;
@@ -575,39 +783,43 @@ interface ApiKeyRow {
 }
 
 async function getSettings(req: Request, env: Env): Promise<Response> {
-  const presented = await adminToken(req, env);
-  if (!presented) return json({ error: "unauthorized" }, 401);
-  const presentedHash = presented === env.DASHBOARD_TOKEN ? null : await sha256Hex(presented);
+  const auth = await requireUser(req, env);
+  if (auth instanceof Response) return auth;
 
   const keys = await env.DB.prepare(
     `SELECT k.id, k.kind, k.label, k.key_hash, k.key_prefix, k.key_value, k.enabled, k.created_at,
             COUNT(l.id) AS requests, COALESCE(SUM(l.total_tokens), 0) AS tokens, MAX(l.ts) AS last_used_at
      FROM api_keys k
-     LEFT JOIN logs l ON k.kind = 'proxy' AND l.key_label = k.label
-     GROUP BY k.id ORDER BY k.kind, k.created_at`,
-  ).all<ApiKeyRow & { requests: number; tokens: number; last_used_at: number | null }>();
+     LEFT JOIN logs l ON l.user_id = k.user_id AND l.key_label = k.label
+     WHERE k.kind = 'proxy' AND k.user_id = ?
+     GROUP BY k.id ORDER BY k.created_at`,
+  ).bind(auth.id).all<ApiKeyRow & { requests: number; tokens: number; last_used_at: number | null }>();
 
-  const hasStoredNvidiaKey = Boolean(await storedNvidiaKey(env));
-  const nvidiaKeySource = hasStoredNvidiaKey ? "dashboard" : env.NVIDIA_API_KEY ? "env" : "none";
+  const hasStoredNvidiaKey = Boolean(await storedNvidiaKey(env, auth.id));
+  const nvidiaKeySource = hasStoredNvidiaKey
+    ? "dashboard"
+    : auth.role === "admin" && env.NVIDIA_API_KEY
+      ? "env"
+      : "none";
 
   return json({
     keys: keys.results.map((k) => ({
       id: k.id, kind: k.kind, label: k.label, keyPrefix: k.key_prefix, key: k.key_value,
       enabled: k.enabled === 1, createdAt: k.created_at,
       requests: k.requests, tokens: k.tokens, lastUsedAt: k.last_used_at,
-      isCurrent: presentedHash !== null && k.key_hash === presentedHash,
+      isCurrent: false,
     })),
     env: {
       nvidiaKeyConfigured: nvidiaKeySource !== "none",
       nvidiaKeySource,
-      dashboardTokenConfigured: Boolean(env.DASHBOARD_TOKEN),
-      proxyKeyLabels: [...parseProxyKeys(env.PROXY_API_KEY).values()],
+      proxyKeyLabels: auth.role === "admin" ? [...parseProxyKeys(env.PROXY_API_KEY).values()] : [],
     },
   });
 }
 
 async function putNvidiaKey(req: Request, env: Env): Promise<Response> {
-  if (!(await adminToken(req, env))) return json({ error: "unauthorized" }, 401);
+  const auth = await requireUser(req, env);
+  if (auth instanceof Response) return auth;
   let body: { key?: unknown };
   try { body = (await req.json()) as typeof body; } catch { return json({ error: "invalid JSON" }, 400); }
   const key = typeof body.key === "string" ? body.key.trim() : "";
@@ -615,64 +827,61 @@ async function putNvidiaKey(req: Request, env: Env): Promise<Response> {
     return json({ error: "Enter a single NVIDIA API key with no spaces." }, 400);
   }
   await env.DB.prepare(
-    `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-  ).bind(NVIDIA_KEY_SETTING, key, Date.now()).run();
+    `INSERT INTO user_settings (user_id, key, value, updated_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  ).bind(auth.id, NVIDIA_KEY_SETTING, key, Date.now()).run();
   modelsCache = null;
   return json({ ok: true });
 }
 
 async function deleteNvidiaKey(req: Request, env: Env): Promise<Response> {
-  if (!(await adminToken(req, env))) return json({ error: "unauthorized" }, 401);
-  await env.DB.prepare("DELETE FROM settings WHERE key = ?").bind(NVIDIA_KEY_SETTING).run();
+  const auth = await requireUser(req, env);
+  if (auth instanceof Response) return auth;
+  await env.DB.prepare("DELETE FROM user_settings WHERE user_id = ? AND key = ?")
+    .bind(auth.id, NVIDIA_KEY_SETTING).run();
   modelsCache = null;
   return json({ ok: true });
 }
 
 async function createKey(req: Request, env: Env): Promise<Response> {
-  if (!(await adminToken(req, env))) return json({ error: "unauthorized" }, 401);
+  const auth = await requireUser(req, env);
+  if (auth instanceof Response) return auth;
   let body: { kind?: unknown; label?: unknown };
   try { body = (await req.json()) as typeof body; } catch { return json({ error: "invalid JSON" }, 400); }
-  const kind = body.kind === "proxy" || body.kind === "admin" ? body.kind : null;
+  const kind = body.kind === "proxy" ? "proxy" : null;
   const label = typeof body.label === "string" ? body.label.trim() : "";
   if (!kind || !/^[A-Za-z0-9 _-]{1,40}$/.test(label)) {
-    return json({ error: "kind must be proxy|admin and label 1-40 chars (letters, numbers, space, _ or -)" }, 400);
+    return json({ error: "kind must be proxy and label 1-40 chars (letters, numbers, space, _ or -)" }, 400);
   }
-  const key = `${kind === "proxy" ? "sk-proxy-" : "sk-admin-"}${randomHex(24)}`;
+  const key = `sk-proxy-${randomHex(24)}`;
   try {
     await env.DB.prepare(
-      "INSERT INTO api_keys (kind, label, key_hash, key_prefix, key_value, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-    ).bind(kind, label, await sha256Hex(key), key.slice(0, 14), key, Date.now()).run();
+      "INSERT INTO api_keys (user_id, kind, label, key_hash, key_prefix, key_value, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).bind(auth.id, kind, label, await sha256Hex(key), key.slice(0, 14), key, Date.now()).run();
   } catch {
     return json({ error: `a ${kind} key named "${label}" already exists` }, 409);
   }
-  // Admin-only Settings can reveal this value later; auth still uses the hash.
+  // Settings can reveal this value later; proxy auth still uses the hash.
   return json({ key, kind, label, keyPrefix: key.slice(0, 14) }, 201);
 }
 
 async function patchKey(req: Request, env: Env, id: number): Promise<Response> {
-  const presented = await adminToken(req, env);
-  if (!presented) return json({ error: "unauthorized" }, 401);
+  const auth = await requireUser(req, env);
+  if (auth instanceof Response) return auth;
   let body: { enabled?: unknown };
   try { body = (await req.json()) as typeof body; } catch { return json({ error: "invalid JSON" }, 400); }
   if (typeof body.enabled !== "boolean") return json({ error: "enabled must be a boolean" }, 400);
   const row = await env.DB.prepare("SELECT * FROM api_keys WHERE id = ?").bind(id).first<ApiKeyRow>();
-  if (!row) return json({ error: "not found" }, 404);
-  if (!body.enabled && row.kind === "admin" && presented !== env.DASHBOARD_TOKEN && row.key_hash === (await sha256Hex(presented))) {
-    return json({ error: "you are signed in with this token; create another admin token before disabling it" }, 409);
-  }
+  if (!row || row.kind !== "proxy" || row.user_id !== auth.id) return json({ error: "not found" }, 404);
   await env.DB.prepare("UPDATE api_keys SET enabled = ? WHERE id = ?").bind(body.enabled ? 1 : 0, id).run();
   return json({ ok: true });
 }
 
 async function deleteKey(req: Request, env: Env, id: number): Promise<Response> {
-  const presented = await adminToken(req, env);
-  if (!presented) return json({ error: "unauthorized" }, 401);
+  const auth = await requireUser(req, env);
+  if (auth instanceof Response) return auth;
   const row = await env.DB.prepare("SELECT * FROM api_keys WHERE id = ?").bind(id).first<ApiKeyRow>();
-  if (!row) return json({ error: "not found" }, 404);
-  if (row.kind === "admin" && presented !== env.DASHBOARD_TOKEN && row.key_hash === (await sha256Hex(presented))) {
-    return json({ error: "you are signed in with this token; create another admin token before deleting it" }, 409);
-  }
+  if (!row || row.kind !== "proxy" || row.user_id !== auth.id) return json({ error: "not found" }, 404);
   await env.DB.prepare("DELETE FROM api_keys WHERE id = ?").bind(id).run();
   return json({ ok: true });
 }
@@ -680,13 +889,16 @@ async function deleteKey(req: Request, env: Env, id: number): Promise<Response> 
 let modelsCache: { at: number; ids: string[] } | null = null;
 
 async function listModels(req: Request, env: Env): Promise<Response> {
-  if (!(await adminToken(req, env))) return json({ error: "unauthorized" }, 401);
+  const auth = await requireUser(req, env);
+  if (auth instanceof Response) return auth;
+  const key = await nvidiaKeyFor(env, auth.id);
+  if (!key) return json({ error: "Add your NVIDIA API key in Settings first." }, 400);
   if (modelsCache && Date.now() - modelsCache.at < 600_000) {
     return json({ models: modelsCache.ids, cached: true });
   }
   const base = (env.NVIDIA_BASE_URL ?? "https://integrate.api.nvidia.com").replace(/\/$/, "");
   const upstream = await fetch(`${base}/v1/models`, {
-    headers: { Authorization: `Bearer ${await nvidiaKey(env)}` },
+    headers: { Authorization: `Bearer ${key}` },
   });
   if (!upstream.ok) return json({ error: `upstream models returned ${upstream.status}` }, 502);
   const data = (await upstream.json()) as { data?: { id: string }[] };
@@ -698,11 +910,29 @@ async function listModels(req: Request, env: Env): Promise<Response> {
 async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
   const bearer = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
   const supplied = bearer || (req.headers.get("x-api-key") ?? "").trim();
-  const label = parseProxyKeys(env.PROXY_API_KEY).get(supplied) ?? (await dbProxyLabel(env, supplied));
+  const envLabel = parseProxyKeys(env.PROXY_API_KEY).get(supplied) ?? null;
+  let label: string | null = null;
+  let userId: number | null = null;
+  if (envLabel) {
+    label = envLabel;
+    userId = await legacyOwnerId(env);
+  } else {
+    const dbKey = await dbProxyKey(env, supplied);
+    if (dbKey) {
+      label = dbKey.label;
+      userId = dbKey.userId;
+    }
+  }
   if (!label) return json({ error: { message: "invalid proxy api key", type: "invalid_request_error" } }, 401);
+  const upstreamKey = await nvidiaKeyFor(env, userId);
+  if (!upstreamKey) {
+    return json({ error: { message: "No NVIDIA API key configured for this account. Add one in Settings.", type: "invalid_request_error" } }, 400);
+  }
+  const live = (event: Record<string, unknown>) => pushLive(env, ctx, userId, event);
 
   const start = Date.now();
   const reqId = crypto.randomUUID();
+  const localLog = ["localhost", "127.0.0.1", "::1", "0.0.0.0"].includes(url.hostname);
   const rawSession = req.headers.get("x-opencode-session") ?? req.headers.get("x-opencode-session-id")
     ?? req.headers.get("x-session-id") ?? req.headers.get("x-session-affinity") ?? "";
   const sessionId = rawSession.trim().slice(0, 120) || null;
@@ -729,19 +959,24 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
       // Not JSON: forward as-is, unlogged model.
     }
   }
+  if (localLog && bodyText !== undefined) {
+    let body: unknown = bodyText;
+    try { body = JSON.parse(bodyText); } catch { /* keep raw */ }
+    console.log(`[conversation] request ${JSON.stringify({ reqId, ts: start, path: url.pathname, model, stream, sessionId, body })}`);
+  }
 
   // Model discovery and other GETs carry no token usage; keep them out of logs and live feed.
   const track = req.method === "POST";
   const requestBytes = bodyText ? new TextEncoder().encode(bodyText).length : 0;
   if (track) {
-    pushLive(env, ctx, {
+    live({
       type: "started", id: reqId, sessionId, ts: start, model, keyLabel: label,
       path: url.pathname, stream, estPromptTokens, requestBytes,
     });
   }
 
   const logId = track ? await insertStart(env, {
-    ts: start, keyLabel: label, path: url.pathname, model,
+    ts: start, userId, keyLabel: label, path: url.pathname, model,
     promptTokens: null, completionTokens: null, totalTokens: null,
     status: 0, latencyMs: 0, ttftMs: null, genMs: null, stream: stream ? 1 : 0, errorDetail: null,
     sessionId,
@@ -756,7 +991,7 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
   headers.delete("accept-encoding");
   headers.delete("connection");
   headers.delete("transfer-encoding");
-  headers.set("Authorization", `Bearer ${await nvidiaKey(env)}`);
+  headers.set("Authorization", `Bearer ${upstreamKey}`);
   if (bodyText !== undefined) headers.delete("content-length");
 
   let upstream: Response;
@@ -770,13 +1005,13 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
     const latencyMs = Date.now() - start;
     const errorDetail = cleanErrorDetail(502, `upstream unreachable: ${e instanceof Error ? e.message : String(e)}`);
     if (track) {
-      pushLive(env, ctx, {
+      live({
         type: "completed", id: reqId, sessionId, ts: start, model, keyLabel: label, path: url.pathname, stream,
         status: 502, promptTokens: null, completionTokens: null, totalTokens: null,
         latencyMs, ttftMs: null, genMs: null, errorDetail, requestBytes, responseBytes: 0,
       });
       ctx.waitUntil(finishLog(env, logId, {
-        ts: start, keyLabel: label, path: url.pathname, model,
+        ts: start, userId, keyLabel: label, path: url.pathname, model,
         promptTokens: null, completionTokens: null, totalTokens: null,
         status: 502, latencyMs, ttftMs: null, genMs: null, stream: stream ? 1 : 0, errorDetail,
         sessionId,
@@ -789,7 +1024,7 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
 
   const isStream = stream && upstream.body && (upstream.headers.get("content-type") ?? "").includes("text/event-stream");
   const baseRow = (): Omit<LogRow, "promptTokens" | "completionTokens" | "totalTokens" | "ttftMs" | "genMs" | "latencyMs" | "errorDetail"> => ({
-    ts: start, keyLabel: label, path: url.pathname, model, status: upstream.status, stream: stream ? 1 : 0,
+    ts: start, userId, keyLabel: label, path: url.pathname, model, status: upstream.status, stream: stream ? 1 : 0,
     sessionId,
   });
 
@@ -811,6 +1046,7 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
     let sawFinishReason = false;
     let sawToolCalls = false;
     let sawDoneSentinel = false;
+    let loggedText = "";
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
     // OpenAI-compatible clients abort the turn when an SSE stream closes
@@ -926,7 +1162,9 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
       if (ttftMs === null) ttftMs = Date.now() - start;
       chunks++;
       responseBytes += chunk.byteLength;
-      emitText(decoder.decode(chunk, { stream: true }), controller);
+      const text = decoder.decode(chunk, { stream: true });
+      if (localLog) loggedText += text;
+      emitText(text, controller);
       const now = Date.now();
       if (now - lastPush > 250) {
         lastPush = now;
@@ -939,7 +1177,7 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
         const estThinkingRate = first ? rate(estThink, first.think) : 0;
         const estTextRate = first ? rate(estText, first.text) : 0;
         const estToolRate = first ? rate(estTool, first.tool) : 0;
-        pushLive(env, ctx, {
+        live({
           type: "progress", id: reqId, sessionId, ts: start, model, keyLabel: label, path: url.pathname, stream,
           elapsedMs: now - start, ttftMs, chunks,
           chars: counts.think + counts.text + counts.tool,
@@ -970,7 +1208,13 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
         : status >= 400
           ? cleanErrorDetail(status, "stream ended with an error")
           : null);
-      pushLive(env, ctx, {
+      if (localLog) {
+        console.log(`[conversation] response ${JSON.stringify({
+          reqId, ts: start, path: url.pathname, model, status, stream: true, streamError,
+          sawFinishReason, sawDoneSentinel, sawToolCalls, raw: loggedText,
+        })}`);
+      }
+      live({
         type: "completed", id: reqId, sessionId, ts: start, model, keyLabel: label, path: url.pathname, stream,
         status, promptTokens, completionTokens, totalTokens, latencyMs, ttftMs, genMs, errorDetail,
         requestBytes, responseBytes, toolNames, ...split,
@@ -989,7 +1233,10 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
           const { done, value } = await reader.read();
           if (done) {
             const tail = decoder.decode();
-            if (tail) emitText(tail, controller);
+            if (tail) {
+              if (localLog) loggedText += tail;
+              emitText(tail, controller);
+            }
             if (buffer) {
               const line = buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
               buffer = "";
@@ -1042,7 +1289,12 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
       const errorDetail = upstream.status >= 400
         ? cleanErrorDetail(upstream.status, errorMessageOf(parsed, text))
         : null;
-      pushLive(env, ctx, {
+      if (localLog) {
+        console.log(`[conversation] response ${JSON.stringify({
+          reqId, ts: start, path: url.pathname, model, status: upstream.status, stream: false, raw: text,
+        })}`);
+      }
+      live({
         type: "completed", id: reqId, sessionId, ts: start, model, keyLabel: label, path: url.pathname, stream,
         status: upstream.status, promptTokens, completionTokens, totalTokens,
         latencyMs, ttftMs: null, genMs: latencyMs, errorDetail,
@@ -1059,6 +1311,35 @@ async function proxy(req: Request, env: Env, ctx: ExecutionContext, url: URL): P
   return upstream;
 }
 
+async function route(req: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
+  if (url.pathname === "/health") return json({ ok: true });
+  if (url.pathname === "/api/session" && req.method === "GET") {
+    const auth = await requireUser(req, env);
+    if (auth instanceof Response) return auth;
+    return json({ user: auth });
+  }
+  if (url.pathname === "/api/live") {
+    // Browsers cannot set headers on WebSocket upgrades, so the ID token rides the query string.
+    const verified = await verifyFirebaseToken(url.searchParams.get("token") ?? "", env);
+    if (!verified.ok) return json({ error: verified.code, message: verified.message }, verified.status);
+    const account = await provisionUser(env, verified.user);
+    return env.LIVE_FEED.get(env.LIVE_FEED.idFromName(`user:${account.id}`)).fetch(req);
+  }
+  if (url.pathname === "/api/dashboard" && req.method === "GET") return dashboard(req, env);
+  if (url.pathname === "/api/settings" && req.method === "GET") return getSettings(req, env);
+  if (url.pathname === "/api/settings/nvidia-key") {
+    if (req.method === "POST") return putNvidiaKey(req, env);
+    if (req.method === "DELETE") return deleteNvidiaKey(req, env);
+  }
+  if (url.pathname === "/api/models" && req.method === "GET") return listModels(req, env);
+  if (url.pathname === "/api/keys" && req.method === "POST") return createKey(req, env);
+  const keyMatch = url.pathname.match(/^\/api\/keys\/(\d+)$/);
+  if (keyMatch && req.method === "PATCH") return patchKey(req, env, Number(keyMatch[1]));
+  if (keyMatch && req.method === "DELETE") return deleteKey(req, env, Number(keyMatch[1]));
+  if (url.pathname.startsWith("/v1/")) return proxy(req, env, ctx, url);
+  return json({ error: "not found" }, 404);
+}
+
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     try {
@@ -1068,28 +1349,23 @@ export default {
       if (url.pathname.includes("//")) {
         url.pathname = url.pathname.replace(/\/{2,}/g, "/");
       }
-      if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
-      if (url.pathname === "/health") return json({ ok: true });
-      if (url.pathname === "/api/live") {
-        // Browsers cannot set headers on WebSocket upgrades, so the token rides the query string.
-        if (!(await validateToken(url.searchParams.get("token") ?? "", env))) {
-          return json({ error: "unauthorized" }, 401);
-        }
-        return env.LIVE_FEED.get(env.LIVE_FEED.idFromName("global")).fetch(req);
+      if (!originAllowed(req, url)) {
+        return json({ error: "origin_not_allowed", message: "This origin is not allowed." }, 403);
       }
-      if (url.pathname === "/api/dashboard" && req.method === "GET") return dashboard(req, env);
-      if (url.pathname === "/api/settings" && req.method === "GET") return getSettings(req, env);
-      if (url.pathname === "/api/settings/nvidia-key") {
-        if (req.method === "POST") return putNvidiaKey(req, env);
-        if (req.method === "DELETE") return deleteNvidiaKey(req, env);
+      const origin = req.headers.get("origin");
+      let res: Response;
+      if (req.method === "OPTIONS") {
+        res = new Response(null, { headers: CORS_HEADERS });
+      } else {
+        res = await route(req, env, ctx, url);
       }
-      if (url.pathname === "/api/models" && req.method === "GET") return listModels(req, env);
-      if (url.pathname === "/api/keys" && req.method === "POST") return createKey(req, env);
-      const keyMatch = url.pathname.match(/^\/api\/keys\/(\d+)$/);
-      if (keyMatch && req.method === "PATCH") return patchKey(req, env, Number(keyMatch[1]));
-      if (keyMatch && req.method === "DELETE") return deleteKey(req, env, Number(keyMatch[1]));
-      if (url.pathname.startsWith("/v1/")) return proxy(req, env, ctx, url);
-      return json({ error: "not found" }, 404);
+      if (origin && res.status !== 101) {
+        const headers = new Headers(res.headers);
+        headers.set("Access-Control-Allow-Origin", origin);
+        headers.set("Vary", "Origin");
+        res = new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+      }
+      return res;
     } catch (e) {
       console.error("request failed", e);
       return json({ error: "internal server error" }, 500);

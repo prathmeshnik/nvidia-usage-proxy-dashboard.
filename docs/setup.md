@@ -31,17 +31,58 @@ npm run db:migrate:remote
 
 ## 2. Worker: set secrets, then deploy
 
-Generate two secrets yourself first (don't reuse either anywhere else):
+Generate one secret yourself first (don't reuse it anywhere else):
 
 ```bash
 openssl rand -hex 24   # use for the proxy key, prefix it with sk-proxy-
-openssl rand -hex 32   # use for the dashboard token
 ```
 
 ```bash
 npx wrangler secret put NVIDIA_API_KEY     # your real nvapi-... key
-npx wrangler secret put DASHBOARD_TOKEN    # paste the second random value
+npx wrangler secret put ADMIN_EMAILS       # optional: your email, to inherit legacy data/keys
 ```
+
+Dashboard login is handled by Firebase Auth (Google + email/password), not by
+`DASHBOARD_TOKEN`. Set your Firebase project id in `worker/wrangler.jsonc`
+(`FIREBASE_PROJECT_ID` — replace `replace-with-firebase-project-id`). The
+Worker verifies each Firebase ID token against Google's public JWKS. Every
+verified email gets an account created automatically on first sign-in; each
+account has its own workspace (logs, proxy keys, NVIDIA key, live feed).
+`ADMIN_EMAILS` (comma-separated) only marks accounts that inherit any legacy
+pre-multi-user data and the shared `PROXY_API_KEY` / `NVIDIA_API_KEY` secrets;
+other users just add their own NVIDIA key in Settings. If you migrated from
+the old token login, delete the unused secret with
+`npx wrangler secret delete DASHBOARD_TOKEN`.
+
+### Firebase Auth setup
+
+1. In the Firebase Console, open your project → **Authentication** →
+   **Sign-in method** and enable **Google** and **Email/Password**.
+2. Under **Authentication → Settings → Authorized domains**, make sure
+   `nvidia.madebynik.in` and `www.nvidia.madebynik.in` are listed (add
+   `localhost` for local development). Firebase adds the project's
+   `*.firebaseapp.com` / `*.web.app` domains automatically.
+3. Open **Project settings → General → Your apps**, choose (or add) the Web
+   app, and copy the config values. These are public client identifiers, not
+   secrets:
+   - `apiKey` → `NEXT_PUBLIC_FIREBASE_API_KEY`
+   - `authDomain` → `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN`
+   - `projectId` → `NEXT_PUBLIC_FIREBASE_PROJECT_ID` (also put this in
+     `worker/wrangler.jsonc` as `FIREBASE_PROJECT_ID`)
+   - `appId` → `NEXT_PUBLIC_FIREBASE_APP_ID`
+4. Email/password accounts must verify their email before the Worker allows
+   dashboard access. The login screen shows a resend button and an
+   "I've verified" check. Google accounts are already verified.
+5. No per-user allowlist is needed. On first sign-in the Worker creates the
+   account and an empty isolated workspace automatically. The optional
+   `ADMIN_EMAILS` secret only marks the owner account that should inherit
+   pre-existing single-user data and shared Worker secrets.
+6. Both `https://www.nvidia.madebynik.in` (landing) and
+   `https://nvidia.madebynik.in` (dashboard) must be listed under Firebase
+   **Authentication → Settings → Authorized domains**. The standalone landing
+   page's "Get started" button links to the dedicated dashboard sign-in page at
+   `https://nvidia.madebynik.in/auth`, which supports Google and
+   email/password login and signup.
 
 For the proxy key you can name keys per client — usage in the dashboard is
 split by label. Format: `label:key,label2:key2`. Example:
@@ -201,17 +242,33 @@ NVIDIA key stays in the Worker.
 cd ../web
 npm install
 cp .env.local.example .env.local
-# edit .env.local: NEXT_PUBLIC_API_URL=https://<your-worker>
-npm run dev        # http://localhost:3000 — enter your DASHBOARD_TOKEN
+# edit .env.local:
+#   NEXT_PUBLIC_API_URL=https://<your-worker>
+#   NEXT_PUBLIC_FIREBASE_API_KEY=...
+#   NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN=<project>.firebaseapp.com
+#   NEXT_PUBLIC_FIREBASE_PROJECT_ID=<project-id>
+#   NEXT_PUBLIC_FIREBASE_APP_ID=1:...:web:...
+npm run dev        # http://localhost:3000 — sign in with Google or email/password
 ```
+
+`web/.env.local` is where the Firebase Web API key goes for local development.
+It is gitignored, so it stays out of the public repo. The key is a browser
+identifier, not a secret; the Worker verifies Firebase ID tokens and creates a
+per-user workspace on first sign-in.
 
 ## 6. Dashboard: deploy to Cloudflare Pages
 
-`NEXT_PUBLIC_API_URL` is baked in at build time, so set it before building:
+The static landing page is maintained and deployed separately from this repo.
+`./deploy.sh` deploys only the Worker and dashboard.
+
+`NEXT_PUBLIC_*` values are baked in at build time. They are read from
+`web/.env.local` during `npm run build` / `./deploy.sh`; if you build in CI or
+let Cloudflare Pages run the build, add the same five variables under the
+Pages project's **Settings → Environment variables** instead:
 
 ```bash
 cd web
-NEXT_PUBLIC_API_URL=https://<your-worker> npm run build
+npm run build
 npx wrangler pages deploy out --project-name nvidia-usage-dashboard --branch main
 ```
 
@@ -224,18 +281,19 @@ variable.)
 
 ## 7. Settings page (key management)
 
-The dashboard's **Settings** page creates, reveals, copies, disables, and
-deletes proxy keys and admin (dashboard login) tokens. Generated keys are
-stored in D1 both as a SHA-256 hash (used for authentication) and as a value
-readable only by an authenticated Settings request. Keys created before
-`0005_key_value.sql` cannot be recovered; delete and recreate them to reveal
-them. The upstream NVIDIA key can also be added or rotated from Settings; it is
-stored server-side in D1 (`settings` table) and takes precedence over the
-`NVIDIA_API_KEY` Worker secret, which remains supported as a fallback and for
-initial setup. The expected `PROXY_API_KEY` / `DASHBOARD_TOKEN` env values stay
-in Worker secrets (Cloudflare cannot return secret values), so Settings
-displays them as status only. Apply `0007_settings.sql` (or run `./deploy.sh`)
-before saving an NVIDIA key from the browser.
+Dashboard access uses your Firebase account; old admin/dashboard tokens are no
+longer accepted. The dashboard's **Settings** page creates, reveals, copies,
+disables, and deletes proxy keys. Generated keys are stored in D1 both as a
+SHA-256 hash (used for authentication) and as a value readable only by an
+authenticated Settings request. Keys created before `0005_key_value.sql` cannot
+be recovered; delete and recreate them to reveal them. The upstream NVIDIA key
+can also be added or rotated from Settings; it is stored server-side in D1
+(`settings` table) and takes precedence over the `NVIDIA_API_KEY` Worker
+secret, which remains supported as a fallback and for initial setup. The
+expected `PROXY_API_KEY` env value stays in a Worker secret (Cloudflare cannot
+return secret values), so Settings displays that secret's labels as status only.
+Apply `0007_settings.sql` (or run `./deploy.sh`) before saving an NVIDIA key
+from the browser.
 
 Apply pending migrations and redeploy with the repo-root script:
 
@@ -243,8 +301,7 @@ Apply pending migrations and redeploy with the repo-root script:
 ./deploy.sh
 ```
 
-Your existing `PROXY_API_KEY` / `DASHBOARD_TOKEN` secrets keep working
-unchanged; keys created in Settings are checked in addition to them.
+Your existing `PROXY_API_KEY` secret and proxy keys keep working unchanged.
 
 ## Notes / known limits
 
@@ -264,9 +321,20 @@ unchanged; keys created in Settings are checked in addition to them.
   after pulling this change — no new secrets or tables.
 - **Concurrency** in aggregate stats is requests-per-range; the live feed
   above is the in-flight view while a dashboard is open.
-- The dashboard token is kept in `sessionStorage` only — it is not sent
-  anywhere except your own Worker. Treat the proxy key like a real API key:
-  anyone holding it can spend your NVIDIA quota.
+- The dashboard keeps the Firebase ID token in memory only, refreshes it
+  automatically, and sends it to your Worker as a Bearer token (and as the live
+  WebSocket query parameter, since browsers cannot set WebSocket headers). The
+  token is verified on every Worker request. Treat proxy keys like real API
+  keys: anyone holding one can spend your NVIDIA quota.
+- Multi-user workspaces are isolated per Firebase account. The optional
+  `ADMIN_EMAILS` secret marks the owner account that claims legacy data;
+  every other account starts with its own empty logs, proxy keys, and NVIDIA
+  key.
+- The standalone landing page has no client-side auth code; its "Get started"
+  link goes straight to the dashboard `/auth` page so Firebase auth runs on the
+  dashboard origin only. The Worker API accepts browser origins only from
+  `nvidia.madebynik.in` and `www.nvidia.madebynik.in` (plus localhost for local
+  development).
 - Local iteration without deploying: `cd worker && cp .dev.vars.example .dev.vars`,
   fill it in, `npm run db:migrate:local`, `npm run dev` (Worker on
   `http://localhost:8787` — point `NEXT_PUBLIC_API_URL` there).

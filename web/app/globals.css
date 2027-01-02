@@ -214,15 +214,7 @@ button { -webkit-tap-highlight-color: transparent; }
   position: sticky; top: 0; height: 100dvh;
 }
 .brand { display: flex; align-items: center; gap: 10px; padding: 0 8px 24px; }
-.brand-mark {
-  width: 26px; height: 26px; flex: none; border-radius: 7px; position: relative;
-  background: var(--accent-bright);
-}
-.brand-mark::after {
-  content: ""; position: absolute; left: 7px; right: 7px; top: 7px; bottom: 6px;
-  background: var(--sidebar);
-  clip-path: polygon(50% 0, 100% 100%, 0 100%);
-}
+.brand-mark { display: block; width: 26px; height: 26px; flex: none; border-radius: 7px; }
 .brand-name { font-size: 15px; font-weight: 600; color: #f2f6ef; }
 .side-nav { display: flex; flex-direction: column; gap: 3px; }
 .side-section {
@@ -267,6 +259,20 @@ button { -webkit-tap-highlight-color: transparent; }
   transition: border-color 140ms ease, background-color 140ms ease;
 }
 .side-copy:hover { border-color: rgba(255, 255, 255, 0.28); background: #2f3d33; }
+.side-account {
+  margin-top: 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 0 2px; min-width: 0;
+}
+.side-account-email {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 11.5px; color: #95a298;
+}
+.side-account button {
+  flex: none; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 7px;
+  background: transparent; color: #c3cec4; font-size: 11px; font-weight: 500;
+  padding: 5px 8px; cursor: pointer; transition: border-color 140ms ease, color 140ms ease;
+}
+.side-account button:hover { border-color: rgba(255, 255, 255, 0.28); color: #f2f6ef; }
 
 .main-col {
   flex: 1; min-width: 0; padding: 40px 48px 80px;
@@ -771,11 +777,12 @@ tbody tr:hover { background: var(--row-hover); }
 .gate-card label { font-size: 12px; font-weight: 500; color: var(--secondary); }
 .gate-input { position: relative; }
 .gate-card input {
-  width: 100%; height: 42px; font-size: 13px; padding: 0 68px 0 12px;
+  width: 100%; height: 42px; font-size: 13px; padding: 0 12px;
   border: 1px solid var(--line-strong); border-radius: 10px;
   background: var(--input-bg); color: var(--ink);
   transition: border-color 140ms ease, box-shadow 140ms ease;
 }
+.gate-input input { padding-right: 68px; }
 .gate-card input::placeholder { color: var(--muted); }
 .gate-card input:focus { border-color: var(--accent); outline: none; box-shadow: var(--ring); }
 .gate-reveal {
@@ -792,6 +799,31 @@ tbody tr:hover { background: var(--row-hover); }
 .gate-card .gate-submit:hover { background: var(--btn-bg-hover); }
 .gate-card .gate-submit:disabled { opacity: 0.45; cursor: not-allowed; }
 .gate-card .gate-hint { font-size: 12px; color: var(--muted); }
+.gate-card .gate-notice {
+  margin: 0; padding: 10px 12px; border-radius: 10px;
+  background: rgba(166, 236, 58, 0.1); border: 1px solid rgba(166, 236, 58, 0.28);
+  color: var(--ink); font-size: 12.5px;
+}
+.gate-form { display: grid; gap: 14px; }
+.gate-actions { display: grid; gap: 8px; }
+.gate-user { font-size: 13px; color: var(--secondary); overflow-wrap: anywhere; }
+.gate-user strong { color: var(--ink); font-weight: 600; }
+.gate-card .gate-google, .gate-card .gate-secondary {
+  height: 42px; font-weight: 600; font-size: 13.5px; padding: 0 14px;
+  border: 1px solid var(--line-strong); border-radius: 10px;
+  background: transparent; color: var(--ink); cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+}
+.gate-card .gate-google:hover, .gate-card .gate-secondary:hover { background: var(--hover-bg); border-color: var(--accent); }
+.gate-card .gate-google:disabled, .gate-card .gate-secondary:disabled { opacity: 0.45; cursor: not-allowed; }
+.gate-divider { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 11.5px; }
+.gate-divider::before, .gate-divider::after { content: ""; height: 1px; flex: 1; background: var(--line); }
+.gate-card .gate-linkbtn {
+  justify-self: center; border: 0; background: transparent; padding: 4px 6px;
+  color: var(--secondary); font-size: 12.5px; font-weight: 500; cursor: pointer;
+}
+.gate-card .gate-linkbtn:hover { color: var(--ink); text-decoration: underline; }
+.gate-footnote { margin: 0; text-align: center; color: var(--muted); font-size: 11.5px; }
 .gate-link { font-weight: 500; color: var(--accent); text-decoration: none; }
 .gate-link:hover { text-decoration: underline; }
 

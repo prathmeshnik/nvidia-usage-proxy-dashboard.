@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import Link from "next/link";
 import {
   API_URL,
   clearNvidiaKey,
@@ -14,8 +13,8 @@ import {
   type KeyKind,
   type SettingsData,
 } from "@/lib/api";
-import { clearDashboardToken, useDashboardToken } from "@/lib/useDashboardToken";
 import Sidebar from "@/components/Sidebar";
+import { useAuth } from "@/components/AuthProvider";
 
 const fmt = (n: number) => new Intl.NumberFormat().format(Math.round(n));
 
@@ -151,7 +150,6 @@ function KeySection({
             <li key={k.id} className="key-row">
               <span className="key-main">
                 <span className="key-label">{k.label}</span>
-                {k.isCurrent ? <span className="badge">this session</span> : null}
                 <span className={`badge ${k.enabled ? "badge-on" : "badge-off"}`}>{k.enabled ? "enabled" : "disabled"}</span>
                 <KeySecret value={k.key} prefix={k.keyPrefix} />
               </span>
@@ -164,8 +162,7 @@ function KeySection({
               <span className="key-actions">
                 <button
                   type="button"
-                  disabled={busy || k.isCurrent}
-                  title={k.isCurrent ? "You are signed in with this token" : undefined}
+                  disabled={busy}
                   onClick={() => void act(() => setKeyEnabled(token, k.id, !k.enabled))}
                 >
                   {k.enabled ? "Disable" : "Enable"}
@@ -173,8 +170,7 @@ function KeySection({
                 <button
                   type="button"
                   className="danger"
-                  disabled={busy || k.isCurrent}
-                  title={k.isCurrent ? "You are signed in with this token" : undefined}
+                  disabled={busy}
                   onClick={() => {
                     if (window.confirm(`Delete the ${kind} key "${k.label}"? Clients using it will be rejected immediately.`)) {
                       void act(() => deleteKey(token, k.id));
@@ -193,7 +189,7 @@ function KeySection({
 }
 
 export default function SettingsPage() {
-  const token = useDashboardToken();
+  const { token, user, signOut } = useAuth();
   const [data, setData] = useState<SettingsData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [endpointCopied, setEndpointCopied] = useState(false);
@@ -209,13 +205,12 @@ export default function SettingsPage() {
       setError(null);
     } catch (e) {
       if (e instanceof Error && e.message === "unauthorized") {
-        clearDashboardToken();
-        window.location.href = "/";
+        void signOut();
       } else {
         setError(e instanceof Error ? e.message : "Failed to load settings.");
       }
     }
-  }, [token]);
+  }, [token, signOut]);
 
   useEffect(() => { void load(); }, [load]);
 
@@ -241,30 +236,8 @@ export default function SettingsPage() {
     }
   }
 
-  if (token === undefined) {
-    return (
-      <main className="wrap">
-        <Sidebar />
-        <div className="main-col"><p className="muted">Loading…</p></div>
-      </main>
-    );
-  }
-  if (token === null) {
-    return (
-      <main className="gate">
-        <div className="gate-card">
-          <h1>Settings</h1>
-          <p>Enter your dashboard token on the home page first, then come back here.</p>
-          <Link className="gate-link" href="/">Go to dashboard</Link>
-        </div>
-      </main>
-    );
-  }
-
   const proxyKeys = (data?.keys ?? []).filter((k) => k.kind === "proxy");
-  const adminKeys = (data?.keys ?? []).filter((k) => k.kind === "admin");
   const activeProxy = proxyKeys.filter((k) => k.enabled).length;
-  const activeAdmin = adminKeys.filter((k) => k.enabled).length;
   const endpoint = `${API_URL}/v1`;
   const nvidiaSource = data?.env.nvidiaKeySource ?? (data?.env.nvidiaKeyConfigured ? "env" : "none");
 
@@ -275,7 +248,7 @@ export default function SettingsPage() {
       <header className="page-head">
         <div>
           <h1 className="page-title">Settings</h1>
-          <p className="muted page-sub"><span className="live-dot" aria-hidden="true" />Manage proxy keys, dashboard tokens, and the upstream NVIDIA connection.</p>
+          <p className="muted page-sub"><span className="live-dot" aria-hidden="true" />Manage proxy keys and the upstream NVIDIA connection.</p>
         </div>
       </header>
 
@@ -291,11 +264,9 @@ export default function SettingsPage() {
               <span className="setting-stat-sub">Used by clients to authenticate to the proxy</span>
             </div>
             <div className="setting-stat">
-              <span className="setting-stat-label">Dashboard tokens</span>
-              <strong>{activeAdmin} <small>of {adminKeys.length} active</small></strong>
-              <span className="setting-stat-sub">
-                {data.env.dashboardTokenConfigured ? "Environment DASHBOARD_TOKEN is also configured" : "No environment token configured"}
-              </span>
+              <span className="setting-stat-label">Signed in as</span>
+              <strong>{user.email}</strong>
+              <span className="setting-stat-sub">Firebase account · personal workspace</span>
             </div>
             <div className="setting-stat">
               <span className="setting-stat-label">Upstream NVIDIA key</span>
@@ -327,16 +298,6 @@ export default function SettingsPage() {
                   <code>wrangler secret put</code>, not here.
                 </p>
               ) : null}
-
-              <KeySection
-                kind="admin"
-                title="Dashboard tokens"
-                description="Anyone with one of these tokens can open this dashboard and manage keys. Create a spare before rotating or deleting one — the token you are signed in with is protected from deletion."
-                rows={adminKeys}
-                token={token}
-                reload={load}
-                showUsage={false}
-              />
             </div>
 
             <aside className="settings-side">
@@ -415,10 +376,6 @@ export default function SettingsPage() {
                 <p className="muted">Fallback with the Worker secret:</p>
                 <pre className="cmd-box">cd worker
 npx wrangler secret put NVIDIA_API_KEY</pre>
-                <p className="muted">
-                  Dashboard login via environment secret: {data.env.dashboardTokenConfigured ? "configured (DASHBOARD_TOKEN)" : "not set"}.
-                  Rotate it with <code>npx wrangler secret put DASHBOARD_TOKEN</code> — admin tokens above keep working.
-                </p>
               </section>
             </aside>
           </div>

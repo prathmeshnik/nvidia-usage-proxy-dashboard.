@@ -4,7 +4,8 @@
 	"main": "src/index.ts",
 	"compatibility_date": "2025-09-01",
 	"vars": {
-		"NVIDIA_BASE_URL": "https://integrate.api.nvidia.com"
+		"NVIDIA_BASE_URL": "https://integrate.api.nvidia.com",
+		"FIREBASE_PROJECT_ID": "nvidia-dashboard"
 	},
 	"durable_objects": {
 		"bindings": [

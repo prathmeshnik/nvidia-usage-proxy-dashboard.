@@ -69,7 +69,7 @@ export interface DashboardData {
 
 export const API_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8787").replace(/\/$/, "");
 
-export type KeyKind = "proxy" | "admin";
+export type KeyKind = "proxy";
 
 export interface ApiKeyMeta {
   id: number;
@@ -82,7 +82,6 @@ export interface ApiKeyMeta {
   requests: number;
   tokens: number;
   lastUsedAt: number | null;
-  isCurrent: boolean;
 }
 
 export type NvidiaKeySource = "dashboard" | "env" | "none";
@@ -92,7 +91,6 @@ export interface SettingsData {
   env: {
     nvidiaKeyConfigured: boolean;
     nvidiaKeySource: NvidiaKeySource;
-    dashboardTokenConfigured: boolean;
     proxyKeyLabels: string[];
   };
 }
@@ -100,14 +98,19 @@ export interface SettingsData {
 async function authed(token: string, path: string, init?: RequestInit): Promise<Response> {
   return fetch(`${API_URL}${path}`, {
     ...init,
-    headers: { "X-Dashboard-Token": token, "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...(init?.headers ?? {}) },
   });
+}
+
+async function apiError(res: Response, label: string): Promise<Error> {
+  const body = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+  if (res.status === 401) return new Error("unauthorized");
+  return new Error(body.message ?? body.error ?? `${label} returned ${res.status}`);
 }
 
 export async function fetchSettings(token: string): Promise<SettingsData> {
   const res = await authed(token, "/api/settings");
-  if (res.status === 401) throw new Error("unauthorized");
-  if (!res.ok) throw new Error(`settings API returned ${res.status}`);
+  if (!res.ok) throw await apiError(res, "settings API");
   return res.json() as Promise<SettingsData>;
 }
 
@@ -152,8 +155,7 @@ export async function clearNvidiaKey(token: string): Promise<void> {
 
 export async function fetchModels(token: string): Promise<string[]> {
   const res = await authed(token, "/api/models");
-  if (res.status === 401) throw new Error("unauthorized");
-  if (!res.ok) throw new Error(`models API returned ${res.status}`);
+  if (!res.ok) throw await apiError(res, "models API");
   const body = (await res.json()) as { models?: string[] };
   return body.models ?? [];
 }
@@ -173,10 +175,9 @@ export async function fetchDashboard(
     params.set("range", range);
   }
   const res = await fetch(`${API_URL}/api/dashboard?${params.toString()}`, {
-    headers: { "X-Dashboard-Token": token },
+    headers: { Authorization: `Bearer ${token}` },
     cache: "no-store",
   });
-  if (res.status === 401) throw new Error("unauthorized");
-  if (!res.ok) throw new Error(`dashboard API returned ${res.status}`);
+  if (!res.ok) throw await apiError(res, "dashboard API");
   return res.json() as Promise<DashboardData>;
 }

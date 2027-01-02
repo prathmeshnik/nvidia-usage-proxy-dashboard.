@@ -10,7 +10,6 @@ A drop-in OpenAI-compatible proxy and live dashboard for the NVIDIA API. Track t
 
 - `worker/` — Cloudflare Worker proxy, D1 usage logging, dashboard API, live Durable Object feed
 - `web/` — Next.js dashboard
-- `landing/` — static landing page
 - `docs/` — setup and usage documentation
 
 ## Quick start
@@ -24,5 +23,6 @@ Full setup, client configuration (OpenCode, Claude Code), key management, and op
 ## Good to know
 
 - Request and response bodies are never stored — only token counts, model, timing, status, and key label.
-- Proxy keys and dashboard tokens are managed from the Settings page or Worker secrets.
+- Dashboard access uses Google or email/password sign-in via Firebase; each verified account gets its own workspace automatically.
+- Proxy keys are managed from the Settings page and Worker secrets; request and response bodies are never stored.
 - After initial setup, `./deploy.sh` applies migrations and deploys the Worker and dashboard.

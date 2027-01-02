@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" role="img" aria-labelledby="nv-title">
+  <title id="nv-title">NVIDIA Usage logo</title>
+  <defs>
+    <linearGradient id="nv-lime" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#C8FA6E"/>
+      <stop offset="0.48" stop-color="#A6EC3A"/>
+      <stop offset="1" stop-color="#6CB000"/>
+    </linearGradient>
+    <linearGradient id="nv-shine" x1="32" y1="4" x2="32" y2="34" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="nv-pulse" x1="16" y1="36" x2="48" y2="46" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#D6FF8A"/>
+      <stop offset="1" stop-color="#A6EC3A"/>
+    </linearGradient>
+    <clipPath id="nv-clip">
+      <rect x="4" y="4" width="56" height="56" rx="14"/>
+    </clipPath>
+  </defs>
+
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#nv-lime)"/>
+  <g clip-path="url(#nv-clip)">
+    <rect x="4" y="4" width="56" height="30" fill="url(#nv-shine)"/>
+    <path d="M32 10.5 55.5 51.8H8.5L32 10.5Z" fill="#07100A" stroke="#07100A" stroke-width="2" stroke-linejoin="round"/>
+    <path d="M17.4 42.2H25.1L28.7 35.3L33.7 46.8L37.2 39.8L39.8 42.2H46.6" stroke="url(#nv-pulse)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <rect x="4.5" y="4.5" width="55" height="55" rx="13.5" stroke="#0B120D" stroke-opacity="0.24"/>
+</svg>

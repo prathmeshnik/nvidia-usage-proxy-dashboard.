@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { API_URL } from "@/lib/api";
+import { useAuth } from "@/components/AuthProvider";
 
 function Icon({ name }: { name: "overview" | "models" | "settings" }) {
   const paths = {
@@ -28,6 +29,7 @@ type Theme = "dark" | "light";
 
 export default function Sidebar() {
   const pathname = usePathname();
+  const { user, signOut } = useAuth();
   const [copied, setCopied] = useState(false);
   const [theme, setThemeState] = useState<Theme>("dark");
   const baseUrl = `${API_URL}/v1`;
@@ -47,7 +49,7 @@ export default function Sidebar() {
   return (
     <aside className="sidebar">
       <div className="brand">
-        <span className="brand-mark" aria-hidden="true" />
+        <img className="brand-mark" src="/logo.svg" alt="" width={26} height={26} />
         <span className="brand-name">NVIDIA Usage</span>
       </div>
 
@@ -75,6 +77,11 @@ export default function Sidebar() {
         <button type="button" className={theme === "light" ? "active" : ""} aria-pressed={theme === "light"} onClick={() => chooseTheme("light")}>
           Light
         </button>
+      </div>
+
+      <div className="side-account">
+        <span className="side-account-email" title={user.email ?? ""}>{user.email}</span>
+        <button type="button" onClick={() => void signOut()}>Sign out</button>
       </div>
 
       <div className="side-bottom">

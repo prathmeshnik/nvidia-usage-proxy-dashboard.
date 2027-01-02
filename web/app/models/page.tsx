@@ -1,10 +1,9 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import Link from "next/link";
 import { fetchDashboard, fetchModels, type BreakdownRow } from "@/lib/api";
-import { clearDashboardToken, useDashboardToken } from "@/lib/useDashboardToken";
 import Sidebar from "@/components/Sidebar";
+import { useAuth } from "@/components/AuthProvider";
 
 const fmt = (n: number) => new Intl.NumberFormat().format(Math.round(n));
 const fmt1 = (n: number) => n.toFixed(1);
@@ -35,7 +34,7 @@ function publisher(id: string): string {
 const TYPES: (ModelType | "All")[] = ["All", "Chat", "Embedding", "Vision", "Transcription"];
 
 export default function ModelsPage() {
-  const token = useDashboardToken();
+  const { token, signOut } = useAuth();
   const [models, setModels] = useState<string[] | null>(null);
   const [usage, setUsage] = useState<Map<string, BreakdownRow>>(new Map());
   const [error, setError] = useState<string | null>(null);
@@ -50,8 +49,7 @@ export default function ModelsPage() {
       .then((m) => { setModels(m); setError(null); })
       .catch((e: unknown) => {
         if (e instanceof Error && e.message === "unauthorized") {
-          clearDashboardToken();
-          window.location.href = "/";
+          void signOut();
         } else {
           setError(e instanceof Error ? e.message : "Failed to load models.");
         }
@@ -59,7 +57,7 @@ export default function ModelsPage() {
     fetchDashboard(token, "all")
       .then((d) => setUsage(new Map(d.byModel.map((r) => [r.model ?? "", r]))))
       .catch(() => { /* usage column is best-effort */ });
-  }, [token]);
+  }, [token, signOut]);
 
   useEffect(() => {
     if (!selected) return;
@@ -91,26 +89,6 @@ export default function ModelsPage() {
         return a.localeCompare(b);
       });
   }, [models, usage, query, typeFilter]);
-
-  if (token === undefined) {
-    return (
-      <main className="wrap">
-        <Sidebar />
-        <div className="main-col"><p className="muted">Loading…</p></div>
-      </main>
-    );
-  }
-  if (token === null) {
-    return (
-      <main className="gate">
-        <div className="gate-card">
-          <h1>Models</h1>
-          <p>Enter your dashboard token on the home page first, then come back here.</p>
-          <Link className="gate-link" href="/">Go to dashboard</Link>
-        </div>
-      </main>
-    );
-  }
 
   const selectedUsage = selected ? usage.get(selected) : undefined;
 

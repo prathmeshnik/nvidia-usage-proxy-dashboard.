@@ -3,6 +3,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { API_URL, fetchDashboard, type DashboardData } from "@/lib/api";
 import Sidebar from "@/components/Sidebar";
+import { useAuth } from "@/components/AuthProvider";
 
 const TOP_RANGES = [
   { key: "24h", label: "Today" },
@@ -737,9 +738,7 @@ function LivePanel({ items, status, now, history, toolUses }: { items: LiveItem[
   );
 }
 export default function Page() {
-  const [token, setToken] = useState<string | null>(null);
-  const [draft, setDraft] = useState("");
-  const [showToken, setShowToken] = useState(false);
+  const { token, signOut } = useAuth();
   const [range, setRange] = useState<RangeKey>("7d");
   const [customFrom, setCustomFrom] = useState(() => toLocalInput(Date.now() - 3_600_000));
   const [customTo, setCustomTo] = useState(() => toLocalInput(Date.now()));
@@ -757,13 +756,7 @@ export default function Page() {
   const [toolUses, setToolUses] = useState<ToolUsePoint[]>([]);
   const [liveStatus, setLiveStatus] = useState<"connecting" | "live" | "closed">("connecting");
   const [now, setNow] = useState(() => Date.now());
-  const tokenRef = useRef<string | null>(null);
   const loadRef = useRef<() => void>(() => undefined);
-
-  useEffect(() => {
-    const saved = sessionStorage.getItem("dashboard_token");
-    if (saved) { setToken(saved); tokenRef.current = saved; }
-  }, []);
 
   const load = useCallback(async (t: string, rk: RangeKey, fromMs?: number, toMs?: number) => {
     setLoading(true);
@@ -774,18 +767,14 @@ export default function Page() {
       setUpdatedAt(new Date());
     } catch (e) {
       if (e instanceof Error && e.message === "unauthorized") {
-        sessionStorage.removeItem("dashboard_token");
-        setToken(null);
-        tokenRef.current = null;
-        setData(null);
-        setError("That token was rejected. Check DASHBOARD_TOKEN matches the Worker secret.");
+        void signOut();
       } else {
         setError(e instanceof Error ? e.message : "Failed to load dashboard data.");
       }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [signOut]);
 
   useEffect(() => {
     if (token) void load(token, range, appliedCustom?.from, appliedCustom?.to);
@@ -1017,65 +1006,6 @@ export default function Page() {
       ws?.close();
     };
   }, [token]);
-
-  if (!token) {
-    return (
-      <main className="gate">
-        <div className="gate-shell">
-          <div className="gate-brand">
-            <span className="brand-mark" aria-hidden="true" />
-            <span className="brand-name">NVIDIA Usage</span>
-          </div>
-          <form
-            className="gate-card"
-            onSubmit={(e) => {
-              e.preventDefault();
-              const t = draft.trim();
-              if (!t) return;
-              setError(null);
-              sessionStorage.setItem("dashboard_token", t);
-              tokenRef.current = t;
-              setToken(t);
-            }}
-          >
-            <div className="gate-head">
-              <span className="gate-kicker">Dashboard access</span>
-              <h1>Enter your dashboard token</h1>
-              <p>View token usage, request history, and live activity for your NVIDIA proxy.</p>
-            </div>
-            {error ? <p className="gate-error" role="alert">{error}</p> : null}
-            <div className="gate-field">
-              <label htmlFor="token">Dashboard token</label>
-              <div className="gate-input">
-                <input
-                  id="token"
-                  type={showToken ? "text" : "password"}
-                  autoComplete="current-password"
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  placeholder="DASHBOARD_TOKEN"
-                  autoFocus
-                />
-                <button
-                  type="button"
-                  className="gate-reveal"
-                  onClick={() => setShowToken((v) => !v)}
-                  aria-label={showToken ? "Hide token" : "Show token"}
-                  aria-pressed={showToken}
-                >
-                  {showToken ? "Hide" : "Show"}
-                </button>
-              </div>
-            </div>
-            <button type="submit" className="gate-submit" disabled={!draft.trim()}>
-              Unlock dashboard
-            </button>
-            <p className="gate-hint">The token is kept in this browser tab and sent only to your Worker.</p>
-          </form>
-        </div>
-      </main>
-    );
-  }
 
   const s = data?.summary;
   const fallbackItems: LiveItem[] = (data?.recent ?? []).slice(0, 50).map((r, i) => {

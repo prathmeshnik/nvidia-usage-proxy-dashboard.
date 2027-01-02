@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
+    "dev": "wrangler dev 2>&1 | tee ../conversation.log",
     "deploy": "wrangler d1 migrations apply nvidia-usage --remote --force && wrangler deploy",
     "db:migrate:local": "wrangler d1 migrations apply nvidia-usage --local",
     "db:migrate:remote": "wrangler d1 migrations apply nvidia-usage --remote --force"
